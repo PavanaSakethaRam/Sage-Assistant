@@ -2,8 +2,16 @@
 
 from typing import Protocol
 
-from sage.coding_contracts import CodeModelRequest, CodeProposal
+from sage.coding_contracts import CodeFailure, CodeModelRequest, CodeProposal
 from sage.contracts import ProviderReadiness, ReasoningRequest, ReasoningResult
+
+
+class CodingProviderError(ValueError):
+    """Validated closed failure value, never raw SDK or credential exception text."""
+
+    def __init__(self, failure: CodeFailure) -> None:
+        super().__init__("Coding provider unavailable")
+        self.failure = CodeFailure.model_validate_json(failure.model_dump_json())
 
 
 class ReasoningBackend(Protocol):

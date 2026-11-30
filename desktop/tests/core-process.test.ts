@@ -66,8 +66,10 @@ async function fake(mode = "normal") {
  let result=r.method==='app.shutdown'?{status:'shutting_down'}:r.method==='reasoning.cancel'?{status:'cancelled'}:r.method==='reasoning.start'?{status:'completed',task_id:'t',text:'late',proposal:null,usage:null}:{ai_mode:'local',reasoning_backend:null};
  if(mode==='ready'&&['connection.test','readiness.list'].includes(r.method)){const ready={provider:'copilot',status:'ready',evidence:['explicit_synthetic_check'],version:'sdk:1.0.25/runtime:1.0.102',destination:'GitHub Copilot cloud',diagnostic:null,explanation:'explicit_connection_check_succeeded'};result=r.method==='readiness.list'?{items:[ready]}:ready;}
  if(mode==='saturated-selection'&&r.kind==='request'&&r.method==='settings.get'){held.push(r);fs.writeFileSync(root+'/held',String(held.length));continue;}
- if(mode==='rolled-late'&&r.id==='old'&&!released){held.push(r);continue;}
- if(mode==='rolled-late'&&r.id==='release'){released=true;for(const old of held.splice(0))send({version:1,id:old.id,kind:'response',result});}
+ if(mode==='rolled-late'||mode==='malformed-late'){
+   if(r.id==='old'&&!released){held.push(r);continue;}
+   if(r.id==='release'){released=true;for(const old of held.splice(0))send({version:1,id:old.id,kind:'response',result:mode==='malformed-late'?null:result});}
+ }
  if(mode==='selection-refused'&&r.kind==='host_copilot_selection'&&!r.account){send({version:1,id:r.id,kind:'error',code:'internal_error'});continue;}
  if(r.kind==='host_copilot_selection'){if(mode==='control-overlap'&&r.account){fs.appendFileSync(root+'/selection-frames',JSON.stringify(r)+'\n');heldSelection=r;fs.writeFileSync(root+'/selection-held','1');continue;}if(mode==='control-overlap'&&heldSelection){send({version:1,id:heldSelection.id,kind:'response',result:{generation:heldSelection.generation,status:'selected'}});heldSelection=undefined;}if(mode==='saturated-selection'){selected=r.account;fs.writeFileSync(root+'/selected',JSON.stringify(selected));if(!selected){fs.writeFileSync(root+'/disposed',String(held.length));for(const old of held.splice(0))send({version:1,id:old.id,kind:'error',code:'cancelled'});}}fs.appendFileSync(root+'/selection-frames',JSON.stringify(r)+'\n');result={generation:mode==='selection-mismatch'?r.generation+1:r.generation,status:r.account?'selected':'cleared'};}
  if(r.kind==='host_coding'){fs.appendFileSync(root+'/coding-frames',JSON.stringify(r)+'\n');send({version:1,kind:'host_coding_reply',id:r.id,host_boot_id:r.host_boot_id,generation:r.generation,operation:r.operation,result:{status:'revoked'}});continue;}
@@ -321,6 +323,22 @@ it("runs local notes on the actual isolated Python core after more than 4,096 re
     code: "shutting_down",
   });
 }, 20_000);
+
+subprocessIt(
+  "closes the transport on a malformed reply to a timed-out request",
+  async () => {
+    const core = await fake("malformed-late");
+    expect(
+      await core.request({ ...request("old"), timeout_ms: 25 }),
+    ).toMatchObject({ code: "timeout" });
+
+    expect(await core.request(request("release"))).toMatchObject({
+      kind: "error",
+      code: "internal_error",
+    });
+    expect(core.running).toBe(false);
+  },
+);
 
 subprocessIt(
   "keeps a timed-out reply correlated after the recent ID history advances",

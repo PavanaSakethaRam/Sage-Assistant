@@ -86,6 +86,22 @@ def test_code_contract_parity() -> None:
                 parse()
 
 
+def test_coding_job_failure_contract_parity() -> None:
+    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    legacy = next(row["value"] for row in corpus["cases"] if row["label"] == "job-view")
+    fixtures = corpus["job_failure_cases"]
+    base = {**legacy, **fixtures["base"]}
+    for row in fixtures["cases"]:
+        value = {**base, **row["change"]}
+        if row["valid"]:
+            parsed = CodeJobView.model_validate(value)
+            serialized = parsed.model_dump(mode="json")
+            assert CodeJobView.model_validate(serialized) == parsed, row["label"]
+        else:
+            with pytest.raises(ValidationError):
+                CodeJobView.model_validate(value)
+
+
 def test_creation_and_replacement_have_only_fixed_outputs() -> None:
     create = CodeContext.model_validate(make_context())
     assert [f.name for f in parse_code_proposal(make_proposal(), create).files] == [

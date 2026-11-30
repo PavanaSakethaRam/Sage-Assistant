@@ -155,7 +155,10 @@ def test_windows_startup_registers_owned_handles_and_closes_partial_startup(
             }
         )
         assert core.backend._clock == core.clock
-        selected_source = cast(ProtectedSource, core.backend._token_source)
+        selected_source = cast(
+            ProtectedSource, getattr(core.backend._token_source, "__self__", None)
+        )
+        assert core.backend._token_source == selected_source.acquire
         assert selected_source.executable == tmp_path / "managed-gh"
         assert selected_source.root == tmp_path / "cache/gh-protected"
         assert selected_source.login == "synthetic-user"

@@ -106,12 +106,27 @@ type Pending = {
   resolve: (response: Terminal) => void;
   timer: ReturnType<typeof setTimeout>;
 };
+type ReplyOwner =
+  | Pick<CoreRequest, "kind" | "method">
+  | Pick<SelectionFrame, "kind" | "generation">
+  | Pick<
+      HostCodingControl,
+      "kind" | "id" | "host_boot_id" | "generation" | "operation"
+    >;
+function replyOwner(request: Pending["request"]): ReplyOwner {
+  const { kind } = request;
+  if (kind === "request") return { kind, method: request.method };
+  if (kind === "host_copilot_selection")
+    return { kind, generation: request.generation };
+  const { id, host_boot_id, generation, operation } = request;
+  return { kind, id, host_boot_id, generation, operation };
+}
 export class CoreProcess {
   private child: Child | undefined;
   private closed = false;
   private children = new Set<Child>();
   private recent = new Set<string>();
-  private discarded = new Set<string>();
+  private discarded = new Map<string, ReplyOwner>();
   private stopTransport: (() => void) | undefined;
   private pending = new Map<string, Pending>();
   private handlers = new Set<(progress: Progress) => void>();
@@ -187,19 +202,14 @@ export class CoreProcess {
           const identifier = message.id;
           if (typeof identifier !== "string")
             throw new TypeError("Invalid response");
-          if (this.discarded.has(identifier)) {
-            if (message.kind !== "progress") this.discarded.delete(identifier);
-            continue;
-          }
           const p = this.pending.get(identifier);
-          if (!p) throw new TypeError("Invalid response");
+          const owner = p?.request ?? this.discarded.get(identifier);
+          if (!owner) throw new TypeError("Invalid response");
           if (message.kind === "progress") {
             const progress = parseProgress(message);
-            if (
-              p.request.kind !== "request" ||
-              p.request.method !== "reasoning.start"
-            )
+            if (owner.kind !== "request" || owner.method !== "reasoning.start")
               throw new TypeError("Invalid progress");
+            if (!p) continue;
             for (const handler of this.handlers) {
               try {
                 handler(progress);
@@ -210,18 +220,23 @@ export class CoreProcess {
             continue;
           }
           let response: Terminal;
-          if (
-            p.request.kind === "host_copilot_selection" &&
-            message.kind === "response"
-          ) {
+          if (owner.kind === "request" || message.kind === "error") {
+            response = parseResponse(
+              message,
+              owner.kind === "request" ? owner.method : "settings.get",
+            );
+          } else if (owner.kind === "host_coding") {
+            response = parseHostCodingReply(message, owner);
+          } else {
             if (
               Object.keys(message).sort().join(",") !==
                 "id,kind,result,version" ||
+              message.kind !== "response" ||
               message.version !== 1
             )
               throw new TypeError("Invalid selection response");
             const ack = parseSelectionAck(message.result);
-            if (ack.generation !== p.request.generation)
+            if (ack.generation !== owner.generation)
               throw new TypeError("Invalid selection response");
             response = {
               version: 1,
@@ -229,21 +244,14 @@ export class CoreProcess {
               id: identifier,
               result: ack,
             };
-          } else if (
-            p.request.kind === "host_coding" &&
-            message.kind === "host_coding_reply"
-          ) {
-            response = parseHostCodingReply(message, p.request);
-          } else
-            response = parseResponse(
-              message,
-              p.request.kind === "request" ? p.request.method : "settings.get",
-            );
+          }
           if (response.id !== identifier)
             throw new TypeError("Invalid response");
-          clearTimeout(p.timer);
-          this.pending.delete(identifier);
-          p.resolve(response);
+          if (p) {
+            clearTimeout(p.timer);
+            this.pending.delete(identifier);
+            p.resolve(response);
+          } else this.discarded.delete(identifier);
         }
         if (!decoder.incomplete && frameTimer) {
           clearTimeout(frameTimer);
@@ -403,7 +411,7 @@ export class CoreProcess {
     if (p) {
       clearTimeout(p.timer);
       this.pending.delete(identifier);
-      this.discarded.add(identifier);
+      this.discarded.set(identifier, replyOwner(p.request));
       p.resolve(failure(identifier, code));
       // A late reply still owns its ID after the recent history moves on.
       // Retire an unresponsive transport before its reserved IDs can grow unbounded.
@@ -469,7 +477,10 @@ export class CoreProcess {
               });
               try {
                 const shutdown = randomUUID();
-                this.discarded.add(shutdown);
+                this.discarded.set(shutdown, {
+                  kind: "request",
+                  method: "app.shutdown",
+                });
                 child.stdin.end(
                   encodeFrame({
                     version: 1,

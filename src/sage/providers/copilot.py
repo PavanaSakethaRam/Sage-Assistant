@@ -15,7 +15,15 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
-from sage.coding_contracts import CodeModelRequest, CodeProposal, CodeSource
+from sage.coding_contracts import (
+    CodeFailure,
+    CodeFailureCategory,
+    CodeFailureCode,
+    CodeFailureStage,
+    CodeModelRequest,
+    CodeProposal,
+    CodeSource,
+)
 from sage.config import Settings
 from sage.contracts import (
     Contract,
@@ -27,6 +35,7 @@ from sage.contracts import (
     ReasoningRequest,
     ReasoningResult,
 )
+from sage.providers.base import CodingProviderError
 from sage.providers.session_store import MemorySessionFs, SessionStore
 
 if TYPE_CHECKING:
@@ -213,14 +222,35 @@ class CopilotReasoner:
     async def propose_code(self, request: CodeModelRequest) -> CodeProposal:
         request = CodeModelRequest.model_validate_json(request.model_dump_json())
         result = await self._infer(request)
+        if isinstance(result, CodeFailure):
+            raise CodingProviderError(result)
+        if isinstance(result, ReasoningResult) and result.status == "cancelled":
+            raise asyncio.CancelledError
         if not isinstance(result, CodeProposal):
-            raise ValueError("Coding provider unavailable")
+            raise CodingProviderError(
+                CodeFailure(code="unknown", stage="unknown", category="unknown")
+            )
         return result
 
     async def _infer(
         self, request: ReasoningRequest | CodeModelRequest
-    ) -> ReasoningResult | CodeProposal:
+    ) -> ReasoningResult | CodeProposal | CodeFailure:
         coding = isinstance(request, CodeModelRequest)
+        stage: FailureStage = "token_source"
+
+        def error(
+            code: CodeFailureCode,
+            diagnostic: ProviderDiagnostic | None = None,
+            *,
+            at: CodeFailureStage | None = None,
+            category: CodeFailureCategory = "unknown",
+            detail: CodeFailure | None = None,
+        ) -> ReasoningResult | CodeFailure:
+            self._record_fault(code, diagnostic)
+            if coding:
+                return detail or CodeFailure(code=code, stage=at or stage, category=category)
+            return ReasoningResult(request_id=request.request_id, status="error", text=code)
+
         if (
             self._closed
             or request.backend != "copilot"
@@ -231,30 +261,29 @@ class CopilotReasoner:
                 else self._settings().reasoning_backend != "copilot"
             )
         ):
-            return self._error(request, "inference_unavailable")
+            return error("inference_unavailable", at="unknown")
         if self._token_source is None:
-            return self._error(request, "auth_required")
+            return error("auth_required")
         if not self._runtime_present() or version("github-copilot-sdk") != SDK_VERSION:
-            return self._error(request, "runtime_unavailable")
+            return error("runtime_unavailable", at="unknown")
         if self._fault == "session_cleanup_failed":
-            return self._error(request, self._fault)
+            return error("session_cleanup_failed", at="cleanup")
         if request.request_id in self._active:
-            return self._error(request, "correlation_error")
+            return error("correlation_error", at="unknown")
         remaining = min(
             120.0 if coding else 30.0, (request.deadline - self._clock()).total_seconds()
         )
         if remaining <= 0:
-            return self._error(request, "timeout")
+            return error("timeout", at="unknown", category="io_error")
         running = _Running(asyncio.current_task())
         self._active[request.request_id] = running
         client: Any = None
         path: Path | None = None
         ram = MemorySessionFs()
-        result: ReasoningResult | CodeProposal | None = None
-        cleanup_failed = False
+        result: ReasoningResult | CodeProposal | CodeFailure | None = None
+        cleanup_failed: CodeFailureCategory | None = None
         cancellation: asyncio.CancelledError | None = None
         token: str | None = None
-        stage: FailureStage = "token_source"
         unsubscribe: Callable[[], None] | None = None
         overflow = False
         try:
@@ -400,7 +429,7 @@ class CopilotReasoner:
                     timeout=remaining,
                 )
                 if running.permission_denied:
-                    result = self._error(request, "permission_denied")
+                    result = error("permission_denied")
                 else:
                     try:
                         content = event.data.content
@@ -445,31 +474,40 @@ class CopilotReasoner:
                                 proposal=output.proposal,
                             )
                     except (AttributeError, ValueError, ValidationError, RecursionError):
-                        result = self._error(request, "malformed_output")
+                        result = error(
+                            "malformed_output", at="response_decode", category="contract_error"
+                        )
         except asyncio.CancelledError as exc:
             if not running.cancelled:
                 cancellation = exc
             running.cancelled = True
         except _Incompatible:
-            result = self._error(request, "runtime_incompatible")
+            result = error("runtime_incompatible", category="contract_error")
         except _Cancelled:
             running.cancelled = True
+        except CodingProviderError as exc:
+            result = error(
+                "auth_required" if stage == "token_source" else exc.failure.code, detail=exc.failure
+            )
         except PermissionError:
-            result = self._error(request, "auth_required")
+            result = error("auth_required", category="io_error")
         except TimeoutError:
-            result = self._error(request, "timeout")
+            result = error("timeout", category="io_error")
         except Exception as exc:
             # Inspect classification only; never return/log provider exception content.
             message = str(exc).lower()
             quota = "429" in message or "quota" in message
             auth = any(part in message for part in ("401", "403", "unauthorized", "authentication"))
-            code = "auth_required" if auth else "quota_exhausted" if quota else "runtime_error"
-            result = self._error(
-                request,
+            code: CodeFailureCode = (
+                "auth_required" if auth else "quota_exhausted" if quota else "runtime_error"
+            )
+            category = failure_category(exc)
+            result = error(
                 code,
-                ProviderDiagnostic(stage=stage, category=failure_category(exc))
+                ProviderDiagnostic(stage=stage, category=category)
                 if code == "runtime_error"
                 else None,
+                category=category,
             )
         finally:
             token = None
@@ -486,17 +524,27 @@ class CopilotReasoner:
                     cancellation = exc
             cleanup_failed = cleanup_task.result()
             self._active.pop(request.request_id, None)
-        if cleanup_failed:
-            result = self._error(request, "session_cleanup_failed")
+        current_task = asyncio.current_task()
+        cancelled = (
+            running.cancelled or self._closed or bool(current_task and current_task.cancelling())
+        )
         if overflow:
-            return self._error(request, "malformed_output")
+            result = error("malformed_output", at="response_decode", category="contract_error")
+        elif cancellation is None and not cancelled and self._clock() >= request.deadline:
+            result = error("timeout", category="io_error")
+        if cleanup_failed:
+            if coding and isinstance(result, CodeFailure):
+                self._record_fault("session_cleanup_failed")
+                result = result.model_copy(update={"cleanup_failed": True})
+            else:
+                result = error("session_cleanup_failed", at="cleanup", category=cleanup_failed)
+        if overflow:
+            assert result is not None
+            return result
         if cancellation is not None:
             raise cancellation
-        current_task = asyncio.current_task()
-        if running.cancelled or self._closed or (current_task and current_task.cancelling()):
+        if cancelled:
             return ReasoningResult(request_id=request.request_id, status="cancelled")
-        if self._clock() >= request.deadline:
-            return self._error(request, "timeout")
         assert result is not None
         return result
 
@@ -507,50 +555,44 @@ class CopilotReasoner:
         ram: MemorySessionFs,
         path: Path | None,
         request_id: str,
-    ) -> bool:
-        failed = False
+    ) -> CodeFailureCategory | None:
+        failed: CodeFailureCategory | None = None
         if client is not None:
             if running.cancelled and running.session is not None and not running.aborted:
                 try:
                     async with asyncio.timeout(3):
                         await running.session.abort()
                         running.aborted = True
-                except Exception:
-                    failed = True
+                except Exception as exc:
+                    failed = failed or failure_category(exc)
             if running.session is not None:
                 try:
                     async with asyncio.timeout(3):
                         await running.session.disconnect()
-                except Exception:
-                    failed = True
+                except Exception as exc:
+                    failed = failed or failure_category(exc)
             try:
                 async with asyncio.timeout(5):
                     await client.stop()
-            except Exception:
-                failed = True
+            except Exception as exc:
+                failed = failed or failure_category(exc)
                 try:
                     async with asyncio.timeout(10):
                         await client.force_stop()
-                except Exception:
-                    failed = True
+                except Exception as exc:
+                    failed = failed or failure_category(exc)
         ram.dispose()
         if path is not None:
             try:
                 self.sessions.cleanup(request_id)
-            except OSError:
-                failed = True
+            except OSError as exc:
+                failed = failed or failure_category(exc)
         return failed
 
-    def _error(
-        self,
-        request: ReasoningRequest | CodeModelRequest,
-        code: str,
-        diagnostic: ProviderDiagnostic | None = None,
-    ) -> ReasoningResult:
+    def _record_fault(self, code: str, diagnostic: ProviderDiagnostic | None = None) -> None:
         self._checked = False
         self._fault = code
         self._diagnostic = diagnostic
-        return ReasoningResult(request_id=request.request_id, status="error", text=code)
 
     async def cancel(self, request_id: str) -> None:
         active = self._active.get(request_id)
@@ -584,17 +626,7 @@ class CopilotReasoner:
             self._diagnostic = None
             self._checked = True
         elif result.status == "completed":
-            self._error(
-                ReasoningRequest(
-                    request_id=identifier,
-                    task_id=identifier,
-                    user_text="",
-                    backend="copilot",
-                    deadline=self._clock(),
-                    cancellation_id=identifier,
-                ),
-                "malformed_output",
-            )
+            self._record_fault("malformed_output")
         return self.readiness()
 
     async def aclose(self) -> None:

@@ -4,6 +4,7 @@ import {
   disclosureHash,
   FOCUS_NAMES,
   type CodeDraft,
+  type CodeFailure,
   type CodeJobView,
   type CodeReceipt,
 } from "../shared/coding-contracts";
@@ -61,6 +62,30 @@ const receiptLabels: {
     termination_unconfirmed: "Test termination unconfirmed",
   },
 };
+const failureLabels: Record<CodeFailure["code"], string> = {
+  auth_required: "Copilot authentication is unavailable",
+  inference_unavailable: "Coding inference is unavailable",
+  runtime_unavailable: "The Copilot runtime is unavailable",
+  session_cleanup_failed: "The Copilot session could not be fully closed",
+  correlation_error: "The request could not be matched to its session",
+  timeout: "The request timed out",
+  permission_denied: "A runtime action was refused",
+  malformed_output: "Copilot returned an invalid proposal",
+  runtime_incompatible: "The Copilot runtime is incompatible",
+  quota_exhausted: "Copilot reported a quota limit",
+  runtime_error: "The Copilot runtime reported an error",
+  unknown: "The failure reason was not identified",
+  credential_unavailable: "The protected credential is unavailable",
+  identity_rejected: "GitHub rejected the identity check",
+  identity_mismatch: "The credential belongs to a different account",
+  identity_invalid: "GitHub returned an invalid identity response",
+  tls_error: "The secure connection could not be verified",
+  proposal_invalid: "The proposal did not match the reviewed request",
+  storage_error: "The proposal could not be stored",
+};
+function failureSummary(failure: CodeFailure) {
+  return `${failureLabels[failure.code]} · ${failure.code} · ${failure.stage} · ${failure.category}${failure.http_status == null ? "" : ` · HTTP ${failure.http_status}`}${failure.cleanup_failed ? " · Session cleanup also failed" : ""}`;
+}
 function receiptSummary(receipt: CodeReceipt) {
   if (receipt.scope === "code.test")
     return `focus.test.mjs · ${receiptLabels[receipt.scope][receipt.status]}`;
@@ -89,6 +114,10 @@ export function Development({ api }: { api: SageApi }) {
     [hash, setHash] = useState(""),
     [busy, setBusy] = useState(false),
     [sending, setSending] = useState(false),
+    [lastFailure, setLastFailure] = useState<{
+      jobId: string;
+      failure: CodeFailure;
+    } | null>(null),
     [status, setStatus] = useState("Loading editor status"),
     [history, setHistory] = useState<readonly CodeJobView[]>([]),
     [offset, setOffset] = useState<number | null>(0);
@@ -136,6 +165,8 @@ export function Development({ api }: { api: SageApi }) {
     s.job = value;
     s.epoch++;
     setJob(value);
+    if (value.failure)
+      setLastFailure({ jobId: value.binding.job_id, failure: value.failure });
   }
   function pairSnapshot(value: PairView | null) {
     const s = state.current;
@@ -158,6 +189,7 @@ export function Development({ api }: { api: SageApi }) {
   useEffect(() => {
     const s = state.current;
     s.alive = true;
+    setLastFailure(null);
     const unsubscribe = api.onProgress((event) => {
       if (!s.alive) return;
       if (event.kind === "coding_status") accept(event.job);
@@ -513,6 +545,14 @@ export function Development({ api }: { api: SageApi }) {
           </ul>
         </article>
       )}
+      {lastFailure && (
+        <section aria-label="Latest development failure">
+          <p>
+            Request {lastFailure.jobId} failed.{" "}
+            {failureSummary(lastFailure.failure)}
+          </p>
+        </section>
+      )}
       <label htmlFor="development-prompt">Development prompt</label>
       <textarea
         id="development-prompt"
@@ -569,9 +609,11 @@ export function Development({ api }: { api: SageApi }) {
       <ul aria-label="Development history">
         {history.map((item) => (
           <li key={identity(item)}>
-            {item.binding.job_id} · {jobLabels[item.state]} ·{" "}
+            {item.binding.job_id} · {jobLabels[item.state]}
+            {item.diagnostic ? ` · ${item.diagnostic}` : ""} ·{" "}
             {item.receipts.map(receiptSummary).join(", ") ||
               "No observed receipts"}
+            {item.failure && <p>{failureSummary(item.failure)}</p>}
           </li>
         ))}
       </ul>
