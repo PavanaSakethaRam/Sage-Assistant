@@ -4,8 +4,11 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from copilot.session_events import SessionErrorData, UserMessageData
 from pydantic import ValidationError
 
 import sage.coding_contracts as coding
@@ -220,3 +223,109 @@ def test_typed_error_revalidates_failure_instead_of_carrying_arbitrary_text() ->
     forged = failure.model_copy(update={"code": "PRIVATE_EXCEPTION"})
     with pytest.raises(ValidationError):
         CodingProviderError(forged)
+
+
+def test_coding_schema_sends_portable_shape_but_still_bounds_results(tmp_path: Path) -> None:
+    schemas: list[dict[str, object]] = []
+
+    class SchemaSdk(FakeSdk):
+        async def send(self, prompt: str, **kwargs: Any) -> Any:
+            schemas.append(kwargs["response_schema"])
+            return await super().send(prompt, **kwargs)
+
+    async def run() -> None:
+        sdk = SchemaSdk()
+        proposal = make_proposal()
+        sdk.output = json.dumps({"explanation": "x" * 2001, "files": proposal["files"]})
+        provider = backend(tmp_path, sdk, coding=True)
+        try:
+            with pytest.raises(CodingProviderError) as captured:
+                await provider.propose_code(code_request())
+            assert captured.value.failure.code == "malformed_output"
+            assert captured.value.failure.stage == "response_decode"
+            [schema] = schemas
+            assert schema["additionalProperties"] is False
+            assert schema["required"] == ["explanation", "files"]
+            assert "maxLength" not in json.dumps(schema)
+            assert "maxItems" not in json.dumps(schema)
+        finally:
+            await provider.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("status", "agent", "same_error", "after", "oversized", "expected_status", "expected_code"),
+    [
+        (400, None, True, "other-turn", False, 400, "runtime_error"),
+        (400, None, True, "this-turn", False, 400, "runtime_error"),
+        (403, None, True, None, False, 403, "auth_required"),
+        (429, None, True, None, False, 429, "quota_exhausted"),
+        (True, None, True, None, False, None, "runtime_error"),
+        (400, "child-agent", True, None, False, None, "runtime_error"),
+        (400, None, False, None, False, None, "runtime_error"),
+        (400, None, True, None, True, None, "runtime_error"),
+    ],
+)
+def test_response_wait_keeps_only_the_matching_root_http_status(
+    tmp_path: Path,
+    status: int,
+    agent: str | None,
+    same_error: bool,
+    after: str | None,
+    oversized: bool,
+    expected_status: int | None,
+    expected_code: str,
+) -> None:
+    async def run() -> None:
+        message = "synthetic-private-marker" + ("x" * 4096 if oversized else "")
+
+        class SessionErrorSdk(FakeSdk):
+            async def send(self, prompt: str, **kwargs: Any) -> Any:
+                self.error = RuntimeError("Session error: " + (message if same_error else "other"))
+                event = SimpleNamespace(
+                    type="session.error",
+                    agent_id=agent,
+                    data=SessionErrorData(
+                        error_type="synthetic",
+                        message=message,
+                        status_code=status,
+                        originating_message_id="this-turn",
+                        url="https://example.invalid/synthetic-private-marker",
+                    ),
+                )
+                for handler in self.handlers:
+                    handler(
+                        SimpleNamespace(
+                            type="user.message",
+                            data=UserMessageData(content=prompt, message_id="this-turn"),
+                        )
+                    )
+                    handler(event)
+                    if after:
+                        handler(
+                            SimpleNamespace(
+                                type="session.error",
+                                data=SessionErrorData(
+                                    error_type="synthetic",
+                                    message=message,
+                                    status_code=429,
+                                    originating_message_id=after,
+                                ),
+                            )
+                        )
+                return await super().send(prompt, **kwargs)
+
+        provider = backend(tmp_path, SessionErrorSdk(), coding=True)
+        try:
+            with pytest.raises(CodingProviderError) as captured:
+                await provider.propose_code(code_request())
+            failure = captured.value.failure
+            assert failure.stage == "response_wait"
+            assert failure.http_status == expected_status
+            assert failure.code == expected_code
+            assert message not in failure.model_dump_json()
+        finally:
+            await provider.aclose()
+
+    asyncio.run(run())

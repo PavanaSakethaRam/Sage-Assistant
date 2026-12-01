@@ -8,6 +8,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -116,6 +117,21 @@ class _Output(Contract):
 class _CodeOutput(Contract):
     explanation: Annotated[str, Field(max_length=2_000)]
     files: Annotated[tuple[CodeSource, ...], Field(min_length=1, max_length=4)]
+
+
+def _coding_response_schema() -> dict[str, Any]:
+    # The SDK sends this directly to the selected model. Some providers reject
+    # maxLength and maxItems in strict output schemas. _CodeOutput still checks both.
+    schema = _CodeOutput.model_json_schema()
+    schema["properties"]["explanation"].pop("maxLength")
+    schema["properties"]["files"].pop("maxItems")
+    return schema
+
+
+def _error_digest(message: str) -> bytes | None:
+    if len(message) > 4096:
+        return None
+    return sha256(message.encode("utf-8", errors="surrogatepass")).digest()
 
 
 @dataclass
@@ -245,10 +261,13 @@ class CopilotReasoner:
             at: CodeFailureStage | None = None,
             category: CodeFailureCategory = "unknown",
             detail: CodeFailure | None = None,
+            http_status: int | None = None,
         ) -> ReasoningResult | CodeFailure:
             self._record_fault(code, diagnostic)
             if coding:
-                return detail or CodeFailure(code=code, stage=at or stage, category=category)
+                return detail or CodeFailure(
+                    code=code, stage=at or stage, category=category, http_status=http_status
+                )
             return ReasoningResult(request_id=request.request_id, status="error", text=code)
 
         if (
@@ -286,6 +305,7 @@ class CopilotReasoner:
         token: str | None = None
         unsubscribe: Callable[[], None] | None = None
         overflow = False
+        session_error_http: tuple[bytes | None, int | None] | None = None
         try:
             async with asyncio.timeout(remaining):
                 token = await self._token_source(request.request_id, request.deadline)
@@ -307,6 +327,7 @@ class CopilotReasoner:
             stage = "sdk_import"
             from copilot import CopilotClient, RuntimeConnection
             from copilot.generated.rpc import PermissionDecisionReject
+            from copilot.session_events import SessionErrorData, UserMessageData
 
             stage = "sdk_construct"
             client = construct_client(
@@ -385,13 +406,36 @@ class CopilotReasoner:
                     if request.target is not None:
                         projection["target"] = request.target
                     owned_bytes = 0
+                    turn_id: str | None = None
                     owner = asyncio.current_task()
 
                     def bound(event: Any) -> None:
-                        nonlocal owned_bytes, overflow
+                        nonlocal owned_bytes, overflow, session_error_http, turn_id
                         if overflow:
                             return
                         kind = getattr(event.type, "value", event.type)
+                        if kind in {"user.message", "session.error"}:
+                            if getattr(event, "agent_id", None):
+                                return
+                            data = event.data
+                            # Each session carries one Sage send. Only keep its first
+                            # eligible terminal error, even if more events arrive.
+                            if isinstance(data, UserMessageData) and turn_id is None:
+                                turn_id = data.message_id
+                            elif (
+                                isinstance(data, SessionErrorData)
+                                and turn_id
+                                and (data.originating_message_id or turn_id) == turn_id
+                                and session_error_http is None
+                            ):
+                                status = data.status_code
+                                session_error_http = (
+                                    _error_digest(data.message),
+                                    status
+                                    if type(status) is int and 100 <= status <= 599
+                                    else None,
+                                )
+                            return
                         if kind not in {"assistant.message_delta", "assistant.message"}:
                             return
                         text = getattr(
@@ -425,7 +469,9 @@ class CopilotReasoner:
                 stage = "response_wait"
                 event = await running.session.send_and_wait(
                     prompt,
-                    response_schema=(_CodeOutput if coding else _Output).model_json_schema(),
+                    response_schema=_coding_response_schema()
+                    if coding
+                    else _Output.model_json_schema(),
                     timeout=remaining,
                 )
                 if running.permission_denied:
@@ -495,9 +541,26 @@ class CopilotReasoner:
             result = error("timeout", category="io_error")
         except Exception as exc:
             # Inspect classification only; never return/log provider exception content.
-            message = str(exc).lower()
-            quota = "429" in message or "quota" in message
-            auth = any(part in message for part in ("401", "403", "unauthorized", "authentication"))
+            message = str(exc)
+            http_status = None
+            # The pinned SDK raises this RuntimeError for the terminal session.error
+            # it correlates to this turn. Reuse its status only if the event matches.
+            if stage == "response_wait" and type(exc) is RuntimeError and session_error_http:
+                prefix = "Session error: "
+                if (
+                    session_error_http[0] is not None
+                    and message.startswith(prefix)
+                    and _error_digest(message[len(prefix) :]) == session_error_http[0]
+                ):
+                    http_status = session_error_http[1]
+            lower = message.lower()
+            quota = http_status == 429 or (
+                http_status is None and ("429" in lower or "quota" in lower)
+            )
+            auth = http_status in {401, 403} or (
+                http_status is None
+                and any(part in lower for part in ("401", "403", "unauthorized", "authentication"))
+            )
             code: CodeFailureCode = (
                 "auth_required" if auth else "quota_exhausted" if quota else "runtime_error"
             )
@@ -508,6 +571,7 @@ class CopilotReasoner:
                 if code == "runtime_error"
                 else None,
                 category=category,
+                http_status=http_status,
             )
         finally:
             token = None
