@@ -79,6 +79,74 @@ function connected(overrides = {}) {
     },
   };
 }
+it.each([false, true])(
+  "retains the failed request reason after disclosure clearing and reloads it from history without sending (cleanup_failed=%s)",
+  async (cleanupFailed) => {
+    const failed = job({
+      state: "failed",
+      diagnostic: "provider_error",
+      cancel_requested: true,
+      failure: {
+        code: "identity_rejected",
+        stage: "identity_response",
+        category: "contract_error",
+        http_status: 403,
+        cleanup_failed: cleanupFailed,
+      },
+    });
+    const f = connected({
+      "coding.list": () => ({ items: [failed], next_offset: null }),
+    });
+    const mounted = render(<Development api={f.api} />);
+    await screen.findByText(pair.root_uri);
+    f.emit({ version: 1, kind: "coding_status", job: failed });
+    const reason = screen.getByRole("region", {
+      name: "Latest development failure",
+    });
+    expect(reason).toHaveTextContent("identity_rejected");
+    expect(reason).toHaveTextContent("identity_response");
+    expect(reason).toHaveTextContent("contract_error");
+    expect(reason).toHaveTextContent("HTTP 403");
+    if (cleanupFailed)
+      expect(reason).toHaveTextContent("Session cleanup also failed");
+    else expect(reason).not.toHaveTextContent("Session cleanup also failed");
+    f.emit({ version: 1, kind: "coding_cleared", pair_id: pair.pair_id });
+    expect(screen.queryByText(/Job status:/)).toBeNull();
+    expect(reason).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Load development history" }),
+    );
+    expect(
+      screen.getByRole("list", { name: "Development history" }),
+    ).toHaveTextContent(
+      /Request failed.*provider_error.*identity_rejected.*identity_response.*HTTP 403/,
+    );
+    mounted.unmount();
+
+    const restarted = connected({
+      "coding.list": () => ({ items: [failed], next_offset: null }),
+    });
+    render(<Development api={restarted.api} />);
+    await screen.findByText(pair.root_uri);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Load development history" }),
+    );
+    expect(
+      screen.getByRole("list", { name: "Development history" }),
+    ).toHaveTextContent(
+      /identity_rejected.*identity_response.*contract_error.*HTTP 403/,
+    );
+    for (const sample of [f, restarted])
+      expect(
+        sample.calls.some((item) =>
+          ["coding.start", "connection.test", "reasoning.start"].includes(
+            item.method,
+          ),
+        ),
+      ).toBe(false);
+  },
+);
+
 it("keeps Send disabled when unpaired, exposes no effect control and never models on readiness", async () => {
   const { api, calls } = fixture({ "editor.status": () => null });
   render(<Development api={api} />);

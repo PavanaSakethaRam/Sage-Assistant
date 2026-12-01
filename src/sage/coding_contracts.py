@@ -49,6 +49,67 @@ SafeDiagnostic = Literal[
     "expired",
     "reconciliation_required",
 ]
+CodeFailureCode = Literal[
+    "auth_required",
+    "inference_unavailable",
+    "runtime_unavailable",
+    "session_cleanup_failed",
+    "correlation_error",
+    "timeout",
+    "permission_denied",
+    "malformed_output",
+    "runtime_incompatible",
+    "quota_exhausted",
+    "runtime_error",
+    "unknown",
+    "credential_unavailable",
+    "identity_rejected",
+    "identity_mismatch",
+    "identity_invalid",
+    "tls_error",
+    "proposal_invalid",
+    "storage_error",
+]
+CodeFailureStage = Literal[
+    "token_source",
+    "session_storage",
+    "sdk_import",
+    "sdk_construct",
+    "runtime_start",
+    "runtime_status",
+    "session_create",
+    "response_wait",
+    "protected_store_read",
+    "identity_connect",
+    "identity_response",
+    "identity_validate",
+    "response_decode",
+    "proposal_validation",
+    "proposal_storage",
+    "cleanup",
+    "unknown",
+]
+CodeFailureCategory = Literal[
+    "dependency_error",
+    "contract_error",
+    "io_error",
+    "unexpected_error",
+    "unknown",
+]
+
+
+class CodeFailure(Contract):
+    """Source-free failure facts; no arbitrary provider text is accepted."""
+
+    code: CodeFailureCode
+    stage: CodeFailureStage
+    category: CodeFailureCategory
+    http_status: Annotated[int, Field(strict=True, ge=100, le=599)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    cleanup_failed: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
 FileStatus = Literal[
     "created",
     "applied_saved",
@@ -405,12 +466,18 @@ class CodeJobView(Contract):
     metadata_codepoints: SafeInt
     expires_at: UtcDateTime
     diagnostic: SafeDiagnostic | None
+    failure: CodeFailure | None = Field(default=None, exclude_if=lambda value: value is None)
     receipts: Annotated[tuple[CodeReceipt, ...], BeforeValidator(_tuple)]
     cancel_requested: bool = False
     target: FocusName | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def check_metadata(self) -> Self:
+        if self.failure is not None and (
+            self.state != "failed"
+            or self.diagnostic not in {"provider_error", "provider_unavailable"}
+        ):
+            raise ValueError("Failure detail does not belong to this job state")
         if self.account_generation == 0 and self.account is not None:
             raise ValueError("Unconfigured account generation")
         if (

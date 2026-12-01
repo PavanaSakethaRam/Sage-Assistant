@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import signal
 import sys
@@ -13,6 +14,10 @@ import pytest
 
 from tests.helpers.copilot_fake import FakeSdk
 from tests.unit.test_provider_contract import backend, request
+
+LOGIN_FIXTURES = json.loads(
+    (Path(__file__).parents[1] / "fixtures/github-logins.json").read_text(encoding="utf-8")
+)
 
 
 def test_async_acquisition_is_awaited_before_sdk_and_receives_only_id_deadline(
@@ -455,3 +460,51 @@ def test_protected_source_selection_is_immutable_and_rejects_invalid_login(tmp_p
     with pytest.raises(FrozenInstanceError):
         source.__setattr__("login", "other")
     assert not (tmp_path / "owned").exists()
+
+
+@pytest.mark.parametrize("login", LOGIN_FIXTURES["valid"])
+def test_protected_source_accepts_ordinary_and_managed_login_without_lookup(
+    tmp_path: Path, login: str
+) -> None:
+    from sage.providers.protected_auth import LOGIN, ProtectedSource
+
+    source = ProtectedSource(tmp_path / "missing", tmp_path / "owned", login)
+    assert source.login == login
+    assert LOGIN.fullmatch(login)
+    assert not source.root.exists()
+
+
+@pytest.mark.parametrize("login", LOGIN_FIXTURES["invalid"])
+def test_protected_source_rejects_malformed_login_before_lookup(tmp_path: Path, login: str) -> None:
+    from sage.providers.protected_auth import LOGIN, ProtectedSource
+
+    with pytest.raises(ValueError, match="Invalid selected account"):
+        ProtectedSource(tmp_path / "missing", tmp_path / "owned", login)
+    assert not LOGIN.fullmatch(login)
+    assert not (tmp_path / "owned").exists()
+
+
+def test_managed_login_is_passed_literally_to_protected_lookup_and_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sage.providers.protected_auth import ProtectedSource
+
+    fixture = helper(
+        tmp_path,
+        monkeypatch,
+        """import sys
+assert sys.argv[1:]==['auth','token','--hostname','github.com','--user',
+ 'Mona-Lisa_OCTO','--secure-storage','--no-refresh']
+print('gho_synthetic')
+""",
+    )
+    source = ProtectedSource(fixture.executable, fixture.root, "Mona-Lisa_OCTO")
+    seen = []
+
+    async def identity(token: str, login: str, until: datetime) -> bool:
+        seen.append((token, login))
+        return True
+
+    monkeypatch.setattr(type(source), "_identity", staticmethod(identity))
+    assert asyncio.run(source("managed", deadline())) == "gho_synthetic"
+    assert seen == [("gho_synthetic", "Mona-Lisa_OCTO")]

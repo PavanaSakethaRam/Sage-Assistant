@@ -16,6 +16,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from sage.coding_contracts import CodeFailure, CodeFailureStage
+from sage.contracts import GITHUB_LOGIN_PATTERN
+from sage.providers.base import CodingProviderError
+
 EXECUTABLE_HASHES = {
     "darwin-arm64": "1ffcdcff76db02ff4f9de0fbf784ed4b6d18e434e89450db314b3f77d0f9443b",
     "darwin-x64": "7d209771083d0c886c0b0b88b0b6c89ed0019c8b4ae4ca40659cd1e91ebf0289",
@@ -28,7 +32,7 @@ EXECUTABLE_SIZES = {
     "win32-arm64": 38_398_264,
     "win32-x64": 41_781_560,
 }
-LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", re.ASCII)
+LOGIN = GITHUB_LOGIN_PATTERN
 TOKEN = re.compile(r"gh[ou]_[A-Za-z0-9]{1,251}", re.ASCII)
 
 
@@ -135,7 +139,9 @@ async def run_helper(
     if deadline.tzinfo is None:
         return None
     remaining = min(5.0, (deadline - datetime.now(UTC)).total_seconds())
-    if remaining <= 0 or not trusted_executable(executable):
+    if remaining <= 0:
+        raise TimeoutError
+    if not trusted_executable(executable):
         return None
     process = None
     workers: list[asyncio.Task[bytes]] = []
@@ -144,7 +150,7 @@ async def run_helper(
         env = helper_environment(root)
         remaining = min(remaining, (deadline - datetime.now(UTC)).total_seconds())
         if remaining <= 0:
-            return None
+            raise TimeoutError
         async with asyncio.timeout(remaining):
             starting = asyncio.create_task(
                 asyncio.create_subprocess_exec(
@@ -176,7 +182,9 @@ async def run_helper(
             stdout, _ = await asyncio.gather(*workers)
             code = await process.wait()
             return stdout if code == 0 else None
-    except (OSError, ValueError, TimeoutError):
+    except TimeoutError:
+        raise
+    except (OSError, ValueError):
         return None
     finally:
         if process is not None:
@@ -200,7 +208,18 @@ async def _identity_body(reader: asyncio.StreamReader) -> bytes:
         raise ValueError("Identity response limit")
     lines = header.split(b"\r\n")
     if lines[0] != b"HTTP/1.1 200 OK" and lines[0] != b"HTTP/1.0 200 OK":
-        raise ValueError("Identity rejected")  # No redirect, retry, proxy or endpoint override.
+        status = re.fullmatch(rb"HTTP/1\.[01] ([1-5][0-9]{2}) .*", lines[0])
+        if status is None:
+            raise ValueError("Invalid identity status")
+        # Only the status is retained. Redirects and alternative endpoints stay disallowed.
+        raise CodingProviderError(
+            CodeFailure(
+                code="identity_rejected",
+                stage="identity_response",
+                category="contract_error",
+                http_status=int(status[1]),
+            )
+        )
     fields: dict[bytes, bytes] = {}
     for line in lines[1:-2]:
         name, value = line.split(b":", 1)
@@ -247,9 +266,18 @@ class ProtectedSource:
             raise ValueError("Invalid selected account")
 
     async def __call__(self, request_id: str, deadline: datetime) -> str | None:
+        try:
+            return await self.acquire(request_id, deadline)
+        except CodingProviderError:
+            return None
+
+    async def acquire(self, request_id: str, deadline: datetime) -> str:
+        stage: CodeFailureStage = "protected_store_read"
         token = None
         if deadline.tzinfo is None:
-            return None
+            raise CodingProviderError(
+                CodeFailure(code="credential_unavailable", stage=stage, category="contract_error")
+            )
         deadline = min(deadline, datetime.now(UTC) + timedelta(seconds=5))
         try:
             raw = await run_helper(
@@ -267,31 +295,47 @@ class ProtectedSource:
                 ),
                 deadline,
             )
-            if raw is None:
-                return None
-            token = raw.removesuffix(b"\n").decode("ascii")
-            raw = None
-            if not TOKEN.fullmatch(token) or not await self._identity(token, self.login, deadline):
-                return None
+        except TimeoutError:
+            raise CodingProviderError(
+                CodeFailure(code="timeout", stage=stage, category="io_error")
+            ) from None
+        except OSError:
+            raise CodingProviderError(
+                CodeFailure(code="credential_unavailable", stage=stage, category="io_error")
+            ) from None
+        if raw is None:
+            raise CodingProviderError(
+                CodeFailure(code="credential_unavailable", stage=stage, category="unknown")
+            )
+
+        # The ASCII token allowlist also rejects any undecodable byte replaced here.
+        token = raw.removesuffix(b"\n").decode("ascii", errors="replace")
+        raw = None
+        try:
+            if not TOKEN.fullmatch(token):
+                raise CodingProviderError(
+                    CodeFailure(
+                        code="credential_unavailable", stage=stage, category="contract_error"
+                    )
+                )
+            if not await self._identity(token, self.login, deadline):
+                raise CodingProviderError(
+                    CodeFailure(
+                        code="identity_mismatch",
+                        stage="identity_validate",
+                        category="contract_error",
+                    )
+                )
             return token
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            RecursionError,
-            TimeoutError,
-            asyncio.IncompleteReadError,
-            asyncio.LimitOverrunError,
-        ):
-            return None
         finally:
             token = None
 
     async def _identity(self, token: str, login: str, deadline: datetime) -> bool:
         writer = None
+        stage: CodeFailureStage = "identity_connect"
         remaining = min(5.0, (deadline - datetime.now(UTC)).total_seconds())
         if remaining <= 0:
-            return False
+            raise CodingProviderError(CodeFailure(code="timeout", stage=stage, category="io_error"))
         try:
             async with asyncio.timeout(remaining):
                 reader, writer = await asyncio.open_connection(
@@ -311,17 +355,44 @@ class ProtectedSource:
                     ).encode("ascii")
                 )
                 await writer.drain()
+                stage = "identity_response"
                 body = await _identity_body(reader)
                 from sage.protocol import _pairs
 
+                stage = "identity_validate"
                 account = json.loads(body, object_pairs_hook=_pairs)
-                return (
+                if not (
                     isinstance(account, dict)
                     and isinstance(account.get("login"), str)
-                    and account["login"].lower() == login.lower()
                     and type(account.get("id")) is int
                     and account["id"] > 0
-                )
+                ):
+                    raise ValueError("Invalid identity shape")
+                return bool(account["login"].lower() == login.lower())
+        except CodingProviderError:
+            raise
+        except TimeoutError:
+            raise CodingProviderError(
+                CodeFailure(code="timeout", stage=stage, category="io_error")
+            ) from None
+        except ssl.SSLError:
+            raise CodingProviderError(
+                CodeFailure(code="tls_error", stage=stage, category="io_error")
+            ) from None
+        except OSError:
+            raise CodingProviderError(
+                CodeFailure(code="runtime_error", stage=stage, category="io_error")
+            ) from None
+        except (
+            ValueError,
+            KeyError,
+            RecursionError,
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+        ):
+            raise CodingProviderError(
+                CodeFailure(code="identity_invalid", stage=stage, category="contract_error")
+            ) from None
         finally:
             if writer is not None:
                 writer.close()

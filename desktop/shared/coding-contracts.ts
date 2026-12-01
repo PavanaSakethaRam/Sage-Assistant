@@ -134,6 +134,13 @@ export type CodeTestReceipt = Readonly<{
   output_digest?: string | null;
 }>;
 export type CodeReceipt = CodeFileReceipt | CodeTestReceipt;
+export type CodeFailure = Readonly<{
+  code: (typeof FAILURE_CODES)[number];
+  stage: (typeof FAILURE_STAGES)[number];
+  category: (typeof FAILURE_CATEGORIES)[number];
+  http_status?: number | null;
+  cleanup_failed?: boolean;
+}>;
 export type CodeJobView = Readonly<{
   binding: CodeBinding;
   mode: CodeMode;
@@ -151,6 +158,7 @@ export type CodeJobView = Readonly<{
   metadata_codepoints: number;
   expires_at: string;
   diagnostic: string | null;
+  failure?: CodeFailure | null;
   receipts: readonly CodeReceipt[];
   cancel_requested: boolean;
   target?: FocusName | null;
@@ -261,6 +269,53 @@ const DIAGNOSTICS = [
   "expired",
   "reconciliation_required",
 ];
+const FAILURE_CODES = [
+  "auth_required",
+  "inference_unavailable",
+  "runtime_unavailable",
+  "session_cleanup_failed",
+  "correlation_error",
+  "timeout",
+  "permission_denied",
+  "malformed_output",
+  "runtime_incompatible",
+  "quota_exhausted",
+  "runtime_error",
+  "unknown",
+  "credential_unavailable",
+  "identity_rejected",
+  "identity_mismatch",
+  "identity_invalid",
+  "tls_error",
+  "proposal_invalid",
+  "storage_error",
+] as const;
+const FAILURE_STAGES = [
+  "token_source",
+  "session_storage",
+  "sdk_import",
+  "sdk_construct",
+  "runtime_start",
+  "runtime_status",
+  "session_create",
+  "response_wait",
+  "protected_store_read",
+  "identity_connect",
+  "identity_response",
+  "identity_validate",
+  "response_decode",
+  "proposal_validation",
+  "proposal_storage",
+  "cleanup",
+  "unknown",
+] as const;
+const FAILURE_CATEGORIES = [
+  "dependency_error",
+  "contract_error",
+  "io_error",
+  "unexpected_error",
+  "unknown",
+] as const;
 const TEST_ARGV = [
   "--test",
   "--test-isolation=none",
@@ -707,7 +762,7 @@ export function parseCodeJobView(value: unknown): CodeJobView {
       "diagnostic",
       "receipts",
     ],
-    ["target", "cancel_requested"],
+    ["target", "cancel_requested", "failure"],
   );
   if (
     row.cancel_requested !== undefined &&
@@ -781,6 +836,31 @@ export function parseCodeJobView(value: unknown): CodeJobView {
     invalid();
   utc(row.expires_at);
   nullable(row.diagnostic, (x) => oneOf(x, DIAGNOSTICS));
+  if (Object.hasOwn(row, "failure"))
+    nullable(row.failure, (value) => {
+      if (
+        row.state !== "failed" ||
+        !["provider_error", "provider_unavailable"].includes(
+          row.diagnostic as string,
+        )
+      )
+        invalid();
+      const failure = object(
+        value,
+        ["code", "stage", "category"],
+        ["http_status", "cleanup_failed"],
+      );
+      oneOf(failure.code, FAILURE_CODES);
+      oneOf(failure.stage, FAILURE_STAGES);
+      oneOf(failure.category, FAILURE_CATEGORIES);
+      if (Object.hasOwn(failure, "http_status"))
+        nullable(failure.http_status, (status) => integer(status, 100, 599));
+      if (
+        Object.hasOwn(failure, "cleanup_failed") &&
+        typeof failure.cleanup_failed !== "boolean"
+      )
+        invalid();
+    });
   array(row.receipts, receipt, 100);
   return {
     ...row,
@@ -1243,7 +1323,10 @@ export function parseHostCodingControl(value: unknown): HostCodingControl {
 }
 export function parseHostCodingReply(
   value: unknown,
-  control: HostCodingControl,
+  control: Pick<
+    HostCodingControl,
+    "host_boot_id" | "generation" | "id" | "operation"
+  >,
 ): HostCodingReply {
   frame(value);
   const row = object(value, [

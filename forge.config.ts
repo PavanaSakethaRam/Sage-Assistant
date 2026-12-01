@@ -1,4 +1,5 @@
-import { cp } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { cp, readdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { ForgeConfig } from "@electron-forge/shared-types";
 import { WindowsSafeMakerZIP } from "./scripts/windows-zip-maker";
@@ -29,6 +30,40 @@ const config: ForgeConfig = {
       ({ buildPath }) =>
         copyStagedResources(resolve(".runtime/package"), dirname(buildPath)),
     ],
+  },
+  hooks: {
+    postPackage: async (_config, { platform, outputPaths }) => {
+      if (platform !== "darwin") return;
+      for (const outputPath of outputPaths) {
+        const app = join(outputPath, "Sage.app");
+        const frameworks = join(app, "Contents", "Frameworks");
+        const helpers = (await readdir(frameworks, { withFileTypes: true }))
+          .filter((entry) => entry.isDirectory() && entry.name.endsWith(".app"))
+          .map((entry) => join(frameworks, entry.name));
+        // Packager rewrites the app and helper plists after the fuse hook signs
+        // Electron. Reseal the finished bundles from the inside out.
+        for (const bundle of [...helpers, app]) {
+          execFileSync(
+            "/usr/bin/codesign",
+            [
+              "--force",
+              "--sign",
+              "-",
+              "--preserve-metadata=entitlements,requirements,flags,runtime",
+              bundle,
+            ],
+            { stdio: "inherit" },
+          );
+        }
+        execFileSync(
+          "/usr/bin/codesign",
+          ["--verify", "--deep", "--strict", app],
+          {
+            stdio: "inherit",
+          },
+        );
+      }
+    },
   },
   makers: [new WindowsSafeMakerZIP({}, ["darwin", "win32"])],
   plugins: [

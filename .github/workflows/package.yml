@@ -89,17 +89,26 @@ jobs:
       - name: Actual Windows ZIP content inventory
         if: runner.os == 'Windows'
         run: uv run --locked --no-sync python scripts/check_windows_zip.py
+      - name: Extract and verify the macOS ZIP signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -- out/make/zip/darwin/arm64/Sage-darwin-arm64-*.zip
+          test "$#" -eq 1
+          test -f "$1"
+          /usr/bin/ditto -x -k "$1" "$RUNNER_TEMP/sage-zip-check"
+          /usr/bin/codesign --verify --deep --strict "$RUNNER_TEMP/sage-zip-check/Sage.app"
       - name: Actual ASAR, fuse and external inventory checks
         shell: pwsh
         run: |
-          $appPath = if ($IsMacOS) { Join-Path $env:GITHUB_WORKSPACE 'out/Sage-darwin-arm64/Sage.app' } elseif ($IsWindows) { Join-Path $env:GITHUB_WORKSPACE 'out/Sage-win32-x64' } else { throw 'Unsupported package host' }
+          $appPath = if ($IsMacOS) { Join-Path $env:RUNNER_TEMP 'sage-zip-check/Sage.app' } elseif ($IsWindows) { Join-Path $env:GITHUB_WORKSPACE 'out/Sage-win32-x64' } else { throw 'Unsupported package host' }
           $manifest = Join-Path $env:GITHUB_WORKSPACE 'build/resource-manifest.json'
           node scripts/check_package.ts $appPath $manifest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Actual frozen fixed probes and note/restart smoke
         shell: pwsh
         run: |
-          $appPath = if ($IsMacOS) { Join-Path $env:GITHUB_WORKSPACE 'out/Sage-darwin-arm64/Sage.app' } elseif ($IsWindows) { Join-Path $env:GITHUB_WORKSPACE 'out/Sage-win32-x64' } else { throw 'Unsupported package host' }
+          $appPath = if ($IsMacOS) { Join-Path $env:RUNNER_TEMP 'sage-zip-check/Sage.app' } elseif ($IsWindows) { Join-Path $env:GITHUB_WORKSPACE 'out/Sage-win32-x64' } else { throw 'Unsupported package host' }
           $resources = if ($IsMacOS) { Join-Path $appPath 'Contents/Resources' } else { Join-Path $appPath 'resources' }
           node scripts/smoke_package.mjs $resources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -50,7 +50,7 @@ npm start
 npm run build
 ```
 
-`python -m sage` is a length-prefixed JSON pipe service for the owned desktop host, not an interactive chat prompt. The desktop starts its fixed `.venv` interpreter in isolated mode. Without verified managed native runtime staging, provider controls remain unavailable; notes still work. Explicit build-time provisioning and staging are described in [testing](docs/testing.md). Packaged startup never downloads a runtime or falls back to developer Python. `npm run make` targets portable ZIPs on macOS and Windows. Installers are deferred; no installer lifecycle support or readiness is claimed. A successful package/make does not establish release support, a valid outer signature, notarization, or redistribution clearance.
+`python -m sage` is a length-prefixed JSON pipe service for the owned desktop host, not an interactive chat prompt. The desktop starts its fixed `.venv` interpreter in isolated mode. Without verified managed native runtime staging, provider controls remain unavailable; notes still work. Explicit build-time provisioning and staging are described in [testing](docs/testing.md). Packaged startup never downloads a runtime or falls back to developer Python. `npm run make` targets portable ZIPs on macOS and Windows. Installers are deferred; no installer lifecycle support or readiness is claimed. The macOS development ZIP uses an ad-hoc signature. Developer ID signing, notarization, and redistribution clearance remain release requirements.
 
 ## Verification
 

@@ -31,6 +31,18 @@ import {
 } from "./coding-fixtures";
 
 describe("closed coding contracts", () => {
+  it("validates job failure details using the shared fixture cases", () => {
+    const legacy = corpus.cases.find((row) => row.label === "job-view");
+    expect(legacy).toBeDefined();
+    const fixtures = corpus.job_failure_cases;
+    const base = { ...legacy!.value, ...fixtures.base };
+    for (const { label, valid, change } of fixtures.cases) {
+      const parse = () => parseCodeJobView({ ...base, ...change });
+      if (valid) expect(parse().failure, label).toEqual(change.failure);
+      else expect(parse, label).toThrow();
+    }
+  });
+
   it("matches every shared fixture row", () => {
     for (const row of corpus.cases) {
       const parse = () => {

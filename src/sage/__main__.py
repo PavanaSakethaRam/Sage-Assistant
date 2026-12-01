@@ -75,7 +75,7 @@ async def _run(
                 runtime_path=runtime_path,
                 settings=service.get_settings,
                 clock=service.clock,
-                token_source=source,
+                token_source=source.acquire if source is not None else None,
             )
 
         service = CoreService(store, backend_factory=backend, coding_backend_factory=backend)

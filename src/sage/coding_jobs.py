@@ -14,6 +14,7 @@ from uuid import uuid4
 from sage.coding_contracts import (
     CodeAck,
     CodeContext,
+    CodeFailure,
     CodeFileIntent,
     CodeFileReceipt,
     CodeGrant,
@@ -44,7 +45,7 @@ from sage.coding_contracts import (
     recipe_hash,
 )
 from sage.contracts import ProviderReadiness
-from sage.providers.base import CodingBackend
+from sage.providers.base import CodingBackend, CodingProviderError
 from sage.storage import StorageError, Store
 
 _TERMINAL = {
@@ -192,21 +193,58 @@ class CodingJobs:
         self._inference_deadline = deadline
         epoch = self._epoch
 
+        def record_failure(failure: CodeFailure) -> None:
+            if self._epoch != epoch or self._context is not context:
+                return
+            with self._transaction() as (db, now):
+                # Cleanup can revoke ownership or purge this job when the clock moves.
+                if self._epoch != epoch or self._context is not context or now >= deadline:
+                    return
+                current = self._view(db, start.job_id)
+                if (
+                    current.binding == context.binding
+                    and current.state == "proposing"
+                    and not current.cancel_requested
+                ):
+                    self._stop(db, current, now, "provider_error", "failed", failure=failure)
+
         async def propose() -> None:
             try:
-                async with asyncio.timeout(max(0, (deadline - self._clock()).total_seconds())):
-                    proposal = await backend.propose_code(request)
-                self.expire()
-                if self._epoch == epoch and self._context is context and self._clock() < deadline:
-                    self.set_proposal(proposal)
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                if self._epoch == epoch:
-                    with self._transaction() as (db, now):
-                        self._stop(
-                            db, self._view(db, start.job_id), now, "provider_error", "failed"
+                try:
+                    async with asyncio.timeout(max(0, (deadline - self._clock()).total_seconds())):
+                        proposal = await backend.propose_code(request)
+                except asyncio.CancelledError:
+                    return
+                except CodingProviderError as error:
+                    record_failure(error.failure)
+                    return
+                except TimeoutError:
+                    record_failure(CodeFailure(code="timeout", stage="unknown", category="unknown"))
+                    return
+                except Exception:
+                    record_failure(CodeFailure(code="unknown", stage="unknown", category="unknown"))
+                    return
+                try:
+                    self.expire()
+                    if (
+                        self._epoch == epoch
+                        and self._context is context
+                        and self._clock() < deadline
+                    ):
+                        self.set_proposal(proposal)
+                except (ValueError, TypeError, AttributeError) as error:
+                    storage = isinstance(error, CodingError) and str(error) == "storage"
+                    record_failure(
+                        CodeFailure(
+                            code="storage_error" if storage else "proposal_invalid",
+                            stage="proposal_storage" if storage else "proposal_validation",
+                            category="io_error" if storage else "contract_error",
                         )
+                    )
+                except Exception:
+                    record_failure(
+                        CodeFailure(code="unknown", stage="proposal_validation", category="unknown")
+                    )
             finally:
                 if self._epoch == epoch:
                     self._inference_deadline = None
@@ -313,6 +351,8 @@ class CodingJobs:
         now: datetime,
         diagnostic: str,
         state: str = "cancelled",
+        *,
+        failure: CodeFailure | None = None,
     ) -> CodeJobView:
         db.execute("UPDATE coding_grants SET revoked=1 WHERE job_id=?", (view.binding.job_id,))
         if self._context is not None and self._context.binding.job_id == view.binding.job_id:
@@ -344,6 +384,11 @@ class CodingJobs:
                 "state": view.state if pending else state,
                 "cancel_requested": True,
                 "diagnostic": diagnostic,
+                "failure": failure
+                if not pending
+                and state == "failed"
+                and diagnostic in {"provider_error", "provider_unavailable"}
+                else None,
             }
         )
         self._save(db, changed, now)

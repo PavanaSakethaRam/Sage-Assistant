@@ -2672,6 +2672,315 @@
       }
     }
   ],
+  "job_failure_cases": {
+    "base": {
+      "state": "failed",
+      "diagnostic": "provider_error",
+      "cancel_requested": true
+    },
+    "cases": [
+      {
+        "label": "failure bounded provider stage",
+        "valid": true,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure bounded HTTP status",
+        "valid": true,
+        "change": {
+          "failure": {
+            "code": "identity_rejected",
+            "stage": "identity_response",
+            "category": "io_error",
+            "http_status": 403
+          }
+        }
+      },
+      {
+        "label": "failure explicit absent detail",
+        "valid": true,
+        "change": {
+          "failure": null
+        }
+      },
+      {
+        "label": "failure explicit absent HTTP status",
+        "valid": true,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "http_status": null
+          }
+        }
+      },
+      {
+        "label": "failure unknown fault without invented stage",
+        "valid": true,
+        "change": {
+          "failure": {
+            "code": "unknown",
+            "stage": "unknown",
+            "category": "unknown"
+          }
+        }
+      },
+      {
+        "label": "failure successful state rejected",
+        "valid": false,
+        "change": {
+          "state": "completed",
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure unrelated diagnostic rejected",
+        "valid": false,
+        "change": {
+          "diagnostic": "expired",
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure arbitrary provider text rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "PRIVATE_PROVIDER_MESSAGE",
+            "stage": "response_wait",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure unknown stage rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "PRIVATE_SOURCE_PATH",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure extra token field rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "token": "SYNTHETIC_NEVER_SECRET"
+          }
+        }
+      },
+      {
+        "label": "failure status string rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "http_status": "403"
+          }
+        }
+      },
+      {
+        "label": "failure boolean status rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "http_status": true
+          }
+        }
+      },
+      {
+        "label": "failure status outside range rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "http_status": 600
+          }
+        }
+      },
+      {
+        "label": "failure cleanup flag true",
+        "valid": true,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "cleanup_failed": true
+          }
+        }
+      },
+      {
+        "label": "failure cleanup flag false",
+        "valid": true,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "cleanup_failed": false
+          }
+        }
+      },
+      {
+        "label": "failure cleanup flag null",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "cleanup_failed": null
+          }
+        }
+      },
+      {
+        "label": "failure cleanup flag text",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "runtime_error",
+            "stage": "response_wait",
+            "category": "io_error",
+            "cleanup_failed": "true"
+          }
+        }
+      },
+      {
+        "label": "failure category outside enumeration rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "identity_rejected",
+            "stage": "identity_response",
+            "category": "source content"
+          }
+        }
+      },
+      {
+        "label": "failure status below range rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "identity_rejected",
+            "stage": "identity_response",
+            "category": "contract_error",
+            "http_status": 99
+          }
+        }
+      },
+      {
+        "label": "failure fractional status rejected",
+        "valid": false,
+        "change": {
+          "failure": {
+            "code": "identity_rejected",
+            "stage": "identity_response",
+            "category": "contract_error",
+            "http_status": 403.5
+          }
+        }
+      },
+      {
+        "label": "failure accepted with provider unavailable",
+        "valid": true,
+        "change": {
+          "diagnostic": "provider_unavailable",
+          "failure": {
+            "code": "identity_rejected",
+            "stage": "identity_response",
+            "category": "contract_error",
+            "http_status": null
+          }
+        }
+      },
+      {
+        "label": "failure proposing state rejected",
+        "valid": false,
+        "change": {
+          "state": "proposing",
+          "failure": {
+            "code": "runtime_error",
+            "stage": "runtime_start",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure cancelled state rejected",
+        "valid": false,
+        "change": {
+          "state": "cancelled",
+          "failure": {
+            "code": "runtime_error",
+            "stage": "runtime_start",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure effect diagnostic rejected",
+        "valid": false,
+        "change": {
+          "diagnostic": "effect_failed",
+          "failure": {
+            "code": "runtime_error",
+            "stage": "runtime_start",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure absent diagnostic rejected",
+        "valid": false,
+        "change": {
+          "diagnostic": null,
+          "failure": {
+            "code": "runtime_error",
+            "stage": "runtime_start",
+            "category": "io_error"
+          }
+        }
+      },
+      {
+        "label": "failure explicit null in legacy job",
+        "valid": true,
+        "change": {
+          "state": "context_ready",
+          "diagnostic": null,
+          "failure": null
+        }
+      }
+    ]
+  },
   "hash_vectors": [
     {
       "view": {
