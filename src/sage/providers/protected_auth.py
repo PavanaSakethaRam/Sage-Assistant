@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sage.coding_contracts import CodeFailure, CodeFailureStage
+from sage.contracts import GITHUB_LOGIN_PATTERN
 from sage.providers.base import CodingProviderError
 
 EXECUTABLE_HASHES = {
@@ -31,7 +32,7 @@ EXECUTABLE_SIZES = {
     "win32-arm64": 38_398_264,
     "win32-x64": 41_781_560,
 }
-LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", re.ASCII)
+LOGIN = GITHUB_LOGIN_PATTERN
 TOKEN = re.compile(r"gh[ou]_[A-Za-z0-9]{1,251}", re.ASCII)
 
 

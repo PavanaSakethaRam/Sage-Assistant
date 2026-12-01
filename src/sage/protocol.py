@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self, cast
 
 from pydantic import Field, ValidationError, model_validator
 
-from sage.contracts import Contract
+from sage.contracts import GITHUB_LOGIN_PATTERN, Contract
 
 MAX_FRAME_BYTES = 1_048_576
 RpcId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
@@ -40,7 +40,7 @@ class Request(Contract):
 
 class SelectedAccount(Contract):
     host: Literal["github.com"]
-    login: Annotated[str, Field(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")]
+    login: Annotated[str, Field(pattern=GITHUB_LOGIN_PATTERN)]
 
 
 class SelectionFrame(Contract):

@@ -59,12 +59,17 @@ def test_private_selection_closed_schema_boot_generation_replay(tmp_path: Path) 
     asyncio.run(run())
 
 
-def test_selection_replaces_closes_old_backend_and_invalidates_readiness(tmp_path: Path) -> None:
+@pytest.mark.parametrize("login", ["synthetic-user", "Mona-Lisa_OCTO"])
+def test_selection_replaces_closes_old_backend_and_invalidates_readiness(
+    tmp_path: Path, login: str
+) -> None:
     async def run() -> None:
         sdks: list[FakeSdk] = []
         providers: list[CopilotReasoner] = []
+        selected: list[SelectedAccount | None] = []
 
         def factory(account: SelectedAccount | None) -> CopilotReasoner:
+            selected.append(account)
             root = tmp_path / f"source-{len(sdks)}"
             root.mkdir()
             sdk = FakeSdk()
@@ -84,10 +89,14 @@ def test_selection_replaces_closes_old_backend_and_invalidates_readiness(tmp_pat
                 "params": {"ai_mode": "assistant", "reasoning_backend": "copilot"},
             }
         )
-        assert (await service.select_account(frame()))["result"] == {
+        selected_reply = await service.select_account(
+            frame(account={"host": "github.com", "login": login})
+        )
+        assert selected_reply.get("result") == {
             "generation": 1,
             "status": "selected",
         }
+        assert selected[-1] == SelectedAccount(host="github.com", login=login)
         assert providers[-1].readiness().status == "not_configured"
         assert sdks[-1].created == 0
         await service.dispatch(

@@ -1,10 +1,17 @@
 """Reject hostile framing before it can reach domain authority."""
 
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from sage.protocol import ProtocolError, encode_frame, read_frame
+from sage.protocol import ProtocolError, SelectedAccount, encode_frame, read_frame
+
+LOGIN_FIXTURES = json.loads(
+    (Path(__file__).parents[1] / "fixtures/github-logins.json").read_text(encoding="utf-8")
+)
 
 
 def read(data: bytes) -> dict[str, object]:
@@ -87,3 +94,29 @@ def test_unencodable_response_is_safe(value: dict[str, object]) -> None:
 def test_excessive_json_nesting_is_safe() -> None:
     with pytest.raises(ProtocolError):
         read(raw(b'{"x":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}"))
+
+
+@pytest.mark.parametrize("login", LOGIN_FIXTURES["valid"])
+def test_selected_account_preserves_valid_ordinary_and_managed_login(login: str) -> None:
+    assert SelectedAccount(host="github.com", login=login).model_dump() == {
+        "host": "github.com",
+        "login": login,
+    }
+
+
+@pytest.mark.parametrize("login", LOGIN_FIXTURES["invalid"] + [None, 1, b"emu_cisco"])
+def test_selected_account_rejects_malformed_or_coerced_login(login: object) -> None:
+    with pytest.raises(ValidationError):
+        SelectedAccount.model_validate({"host": "github.com", "login": login})
+
+
+@pytest.mark.parametrize("host", ["evil.com", "github.com\n", "GitHub.com"])
+def test_managed_account_does_not_expand_allowed_host(host: str) -> None:
+    with pytest.raises(ValidationError):
+        SelectedAccount.model_validate({"host": host, "login": "emu_cisco"})
+
+
+def test_selected_managed_account_is_immutable() -> None:
+    account = SelectedAccount(host="github.com", login="Mona-Lisa_OCTO")
+    with pytest.raises(ValidationError):
+        account.login = "other"

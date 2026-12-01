@@ -1,9 +1,18 @@
 """Closed data contracts. Valid data does not itself confer action authority."""
 
+import re
 import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
+
+# Retain ordinary labels and allow normalized Enterprise Managed User names.
+# A compiled Python pattern keeps both consumers on strict full-string semantics.
+GITHUB_LOGIN_PATTERN = re.compile(
+    r"\A(?=.{1,39}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
+    r"|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*_[A-Za-z0-9]{3,8})\Z",
+    re.ASCII,
+)
 
 
 def _literal_text(value: str, *, multiline: bool) -> str:

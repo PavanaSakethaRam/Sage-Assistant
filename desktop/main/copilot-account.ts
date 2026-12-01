@@ -33,7 +33,13 @@ export const EXECUTABLE_SIZES: Record<string, number> = {
   "win32-arm64": 38398264,
   "win32-x64": 41781560,
 };
-const loginShape = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const loginShape =
+  /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*_[A-Za-z0-9]{3,8})$/;
+function validLogin(value: string): boolean {
+  // Preserve ordinary labels and accept GitHub.com managed account shortcodes.
+  // Compare the complete match so no trailing line terminator can be ignored.
+  return value.length <= 39 && loginShape.exec(value)?.[0] === value;
+}
 function closed(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new TypeError("Invalid selection");
@@ -74,7 +80,7 @@ export function parseSelection(value: unknown): SelectionFrame {
     if (
       a.host !== "github.com" ||
       typeof a.login !== "string" ||
-      !loginShape.test(a.login)
+      !validLogin(a.login)
     )
       throw new TypeError("Invalid selection");
   }
@@ -221,9 +227,7 @@ async function metadata(
           return;
         }
         const value = raw.toString("ascii").replace(/\n$/, "");
-        resolve(
-          raw.every((b) => b < 128) && loginShape.test(value) ? value : null,
-        );
+        resolve(raw.every((b) => b < 128) && validLogin(value) ? value : null);
       };
       child.on("error", () => {
         failed = true;

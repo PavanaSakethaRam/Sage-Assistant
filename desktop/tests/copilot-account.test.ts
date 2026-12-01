@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { parseRequest } from "../shared/contracts";
+import githubLogins from "../../tests/fixtures/github-logins.json";
 it("accepts only closed explicit account actions and rejects renderer controls", () => {
   for (const method of ["copilot.chooseAccount", "copilot.disconnect"]) {
     expect(
@@ -107,6 +108,49 @@ it("closes the private selection and acknowledgement schemas", () => {
   });
   expect(() => parseSelectionAck({ generation: 1, status: "ready" })).toThrow();
 });
+it.each(githubLogins.valid)(
+  "preserves an accepted ordinary or managed login in private selection: %j",
+  (login) => {
+    const frame = {
+      version: 1,
+      kind: "host_copilot_selection",
+      id: "pick",
+      boot_id: "a".repeat(32),
+      generation: 1,
+      account: { host: "github.com", login },
+    };
+    expect(parseSelection(frame)).toEqual(frame);
+    expect(parseSelection(frame).account?.login).toBe(login);
+  },
+);
+it.each(githubLogins.invalid)(
+  "rejects a malformed ordinary or managed login in private selection: %j",
+  (login) => {
+    expect(() =>
+      parseSelection({
+        version: 1,
+        kind: "host_copilot_selection",
+        id: "pick",
+        boot_id: "a".repeat(32),
+        generation: 1,
+        account: { host: "github.com", login },
+      }),
+    ).toThrow();
+  },
+);
+it("keeps managed account selection restricted to the literal github.com host", () => {
+  for (const host of ["GITHUB.COM", "github.com\n", "example.com"])
+    expect(() =>
+      parseSelection({
+        version: 1,
+        kind: "host_copilot_selection",
+        id: "pick",
+        boot_id: "a".repeat(32),
+        generation: 1,
+        account: { host, login: "emu_cisco" },
+      }),
+    ).toThrow();
+});
 const subprocessIt = it;
 async function fixture(
   output: string,
@@ -163,6 +207,50 @@ async function fixture(
     },
   };
 }
+subprocessIt.each(githubLogins.valid)(
+  "offers the exact configured ordinary or managed login after one CLI newline: %j",
+  async (login) => {
+    const f = await fixture(`${login}\n`);
+    try {
+      expect(await f.broker.choose()).toEqual({ status: "selected" });
+      expect(f.confirmed).toEqual([login]);
+      expect(f.selected).toEqual([{ host: "github.com", login }]);
+    } finally {
+      await f.broker.close();
+      f.restore();
+    }
+  },
+);
+subprocessIt.each(githubLogins.invalid)(
+  "refuses malformed ordinary or managed metadata before consent: %j",
+  async (login) => {
+    const f = await fixture(`${login}\n`);
+    try {
+      expect(await f.broker.choose()).toEqual({ status: "unavailable" });
+      expect(f.confirmed).toEqual([]);
+      expect(f.selected).toEqual([]);
+    } finally {
+      await f.broker.close();
+      f.restore();
+    }
+  },
+);
+subprocessIt(
+  "also preserves a managed candidate without a terminal CLI newline",
+  async () => {
+    const f = await fixture("Mona-Lisa_OCTO");
+    try {
+      expect(await f.broker.choose()).toEqual({ status: "selected" });
+      expect(f.confirmed).toEqual(["Mona-Lisa_OCTO"]);
+      expect(f.selected).toEqual([
+        { host: "github.com", login: "Mona-Lisa_OCTO" },
+      ]);
+    } finally {
+      await f.broker.close();
+      f.restore();
+    }
+  },
+);
 subprocessIt(
   "offers only bounded configured candidate with native consent and fixed metadata path",
   async () => {
